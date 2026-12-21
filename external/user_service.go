@@ -2,7 +2,6 @@ package external
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"encoding/base64"
@@ -11,32 +10,39 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/IceWhaleTech/CasaOS-Common/internalapi"
 	"github.com/IceWhaleTech/CasaOS-Common/utils/constants"
-	http2 "github.com/IceWhaleTech/CasaOS-Common/utils/http"
 	"github.com/IceWhaleTech/CasaOS-Common/utils/jwt"
 	"github.com/orca-zhang/ecache"
 )
 
 const (
+	// Deprecated: nothing in this package reads this file any more. The signing key
+	// and token validation use internalapi.UserServiceSocket only; a TCP address
+	// file is spoofable by any local process. Kept so dependants still compile.
 	UserServiceAddressFilename = "user-service.url"
 	GatewaySockFilename        = "zimaos-gateway.sock"
+
+	// maxJWKSBytes bounds the JWKS response; a real one is a few hundred bytes.
+	maxJWKSBytes       = 64 << 10
+	maxParseTokenBytes = 64 << 10
 )
 
 var (
+	// publicKeyMu guards the two cache fields below. It is never held across the
+	// network call, so a stalled user-service cannot block cached lookups.
+	publicKeyMu            sync.Mutex
 	cachedPublicKey        *ecdsa.PublicKey
 	lastUpdate             time.Time
+	jwksFetchTimeout       = 5 * time.Second
 	invalidParseTokenCache = ecache.NewLRUCache(2, 16, time.Minute)
-	readUserServiceAddress = getAddress
-	userServiceAddressFile = filepath.Join(constants.DefaultRuntimePath, UserServiceAddressFilename)
-	gatewaySockFile        = filepath.Join(constants.DefaultRuntimePath, GatewaySockFilename)
+	// userServiceRuntimePath is where ParseToken finds the private user-service socket.
+	userServiceRuntimePath = constants.DefaultRuntimePath
 )
 
 var (
@@ -60,21 +66,19 @@ type ParsedToken struct {
 }
 
 func GetPublicKey(runtimePath string) (*ecdsa.PublicKey, error) {
+	publicKeyMu.Lock()
 	if cachedPublicKey != nil && time.Since(lastUpdate) < 10*time.Second {
-		return cachedPublicKey, nil
+		key := cachedPublicKey
+		publicKeyMu.Unlock()
+		return key, nil
 	}
+	publicKeyMu.Unlock()
 
-	address, err := getAddress(filepath.Join(runtimePath, UserServiceAddressFilename))
-	if err != nil {
-		return nil, err
-	}
-
-	jwksURL, err := url.JoinPath(address, jwt.JWKSPath)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := http.Get(jwksURL)
+	// Private socket only: no TCP / user-service.url fallback, so a process that
+	// binds a stale loopback port cannot substitute its own signing key.
+	client := internalapi.NewClient(runtimePath, internalapi.UserServiceSocket, jwksFetchTimeout)
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("http://unix/" + jwt.JWKSPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch JWKS: %w", err)
 	}
@@ -84,9 +88,12 @@ func GetPublicKey(runtimePath string) (*ecdsa.PublicKey, error) {
 		return nil, fmt.Errorf("failed to fetch JWKS: received status code %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read JWKS response: %w", err)
+	}
+	if len(body) > maxJWKSBytes {
+		return nil, fmt.Errorf("JWKS response exceeds %d bytes", maxJWKSBytes)
 	}
 
 	var jwks jwt.JWKS
@@ -95,7 +102,9 @@ func GetPublicKey(runtimePath string) (*ecdsa.PublicKey, error) {
 		return nil, fmt.Errorf("failed to parse JWKS: %w", err)
 	}
 
-	// Use the first key in JWKS to validate the JWT
+	// Only the first key is used: UserService publishes exactly one signing key,
+	// and the JWKS carries no kid for tokens to select by. Rotation to multiple
+	// keys needs kid-based selection here first.
 	if len(jwks.Keys) == 0 {
 		return nil, fmt.Errorf("no keys found in JWKS")
 	}
@@ -111,15 +120,18 @@ func GetPublicKey(runtimePath string) (*ecdsa.PublicKey, error) {
 		return nil, fmt.Errorf("failed to decode JWK y value: %w", err)
 	}
 
-	cachedPublicKey = &ecdsa.PublicKey{
+	publicKey := &ecdsa.PublicKey{
 		Curve: elliptic.P256(),
 		X:     new(big.Int).SetBytes(xBytes),
 		Y:     new(big.Int).SetBytes(yBytes),
 	}
 
+	publicKeyMu.Lock()
+	cachedPublicKey = publicKey
 	lastUpdate = time.Now()
+	publicKeyMu.Unlock()
 
-	return cachedPublicKey, nil
+	return publicKey, nil
 }
 
 func ParseToken(token string) (*ParsedToken, error) {
@@ -146,41 +158,13 @@ func ParseToken(token string) (*ParsedToken, error) {
 		return nil, err
 	}
 
-	var resp *http.Response
-	address, err := readUserServiceAddress(userServiceAddressFile)
-	if err == nil {
-		parseTokenURL, err := url.JoinPath(address, "/v1/users/parse-token")
-		if err != nil {
-			return nil, err
-		}
-
-		resp, err = http2.Post(parseTokenURL, requestBody, 30*time.Second)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse token: %w", err)
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/users/parse-token", bytes.NewBuffer(requestBody))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err = (&http.Client{
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					var dialer net.Dialer
-					return dialer.DialContext(ctx, "unix", gatewaySockFile)
-				},
-			},
-		}).Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse token: %w", err)
-		}
-	} else {
-		return nil, err
+	// Token validation also goes over the private socket only: a spoofed validator
+	// could vouch for any token.
+	client := internalapi.NewClient(userServiceRuntimePath, internalapi.UserServiceSocket, 30*time.Second)
+	defer client.CloseIdleConnections()
+	resp, err := client.Post("http://unix/v1/users/parse-token", "application/json", bytes.NewReader(requestBody))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse token: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -196,7 +180,7 @@ func ParseToken(token string) (*ParsedToken, error) {
 		Message string      `json:"message"`
 		Data    ParsedToken `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsedResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxParseTokenBytes)).Decode(&parsedResp); err != nil {
 		return nil, fmt.Errorf("failed to decode parse token response: %w", err)
 	}
 

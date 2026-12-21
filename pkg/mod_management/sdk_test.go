@@ -7,13 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
 
 	codegen "github.com/IceWhaleTech/CasaOS-Common/codegen/mod_management"
-	"github.com/IceWhaleTech/CasaOS-Common/external"
+	"github.com/IceWhaleTech/CasaOS-Common/internalapi"
 	modmanagement "github.com/IceWhaleTech/CasaOS-Common/pkg/mod_management"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,9 +63,12 @@ func TestInstallableModulesReturnsNoDataForUnexpectedOKResponse(t *testing.T) {
 }
 
 func TestInstallModule(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("private sockets require Linux")
+	}
 	var installRequests atomic.Int32
 	var port int
-	server, serverPort := newLocalhostServerForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	_, serverPort := newLocalhostServerForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handleManagementRouteForTest(t, w, r, port) {
 			return
 		}
@@ -86,8 +89,7 @@ func TestInstallModule(t *testing.T) {
 	}))
 	port = serverPort
 
-	runtimePath := t.TempDir()
-	writeManagementAddressForTest(t, runtimePath, server.URL)
+	runtimePath := newGatewayForTest(t, port)
 
 	err := modmanagement.RequireModule("doconverter", runtimePath)
 	require.NoError(t, err)
@@ -95,8 +97,11 @@ func TestInstallModule(t *testing.T) {
 }
 
 func TestInstallNoExistModule(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("private sockets require Linux")
+	}
 	var port int
-	server, serverPort := newLocalhostServerForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	_, serverPort := newLocalhostServerForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handleManagementRouteForTest(t, w, r, port) {
 			return
 		}
@@ -114,8 +119,7 @@ func TestInstallNoExistModule(t *testing.T) {
 	}))
 	port = serverPort
 
-	runtimePath := t.TempDir()
-	writeManagementAddressForTest(t, runtimePath, server.URL)
+	runtimePath := newGatewayForTest(t, port)
 
 	err := modmanagement.RequireModule("abc", runtimePath)
 	assert.ErrorIs(t, err, modmanagement.ErrModuleNoInStore)
@@ -169,11 +173,23 @@ func handleManagementRouteForTest(t *testing.T, w http.ResponseWriter, r *http.R
 	return false
 }
 
-func writeManagementAddressForTest(t *testing.T, runtimePath string, address string) {
+func newGatewayForTest(t *testing.T, port int) string {
 	t.Helper()
-
-	err := os.WriteFile(filepath.Join(runtimePath, external.ManagementURLFilename), []byte(address), 0o644)
+	home, err := os.UserHomeDir()
 	require.NoError(t, err)
+	dir, err := os.MkdirTemp(home, ".casaos-module-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	listener, err := internalapi.Listen(dir, internalapi.GatewaySocket)
+	require.NoError(t, err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !handleManagementRouteForTest(t, w, r, port) {
+			http.NotFound(w, r)
+		}
+	})}
+	go server.Serve(listener)
+	t.Cleanup(func() { server.Close() })
+	return dir
 }
 
 func writeJSONForTest(t *testing.T, w http.ResponseWriter, statusCode int, value any) {

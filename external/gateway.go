@@ -1,19 +1,18 @@
-// The commmon package provides structs and functions for external code to interact with this gateway service.
+// The external package provides functions for interacting with CasaOS services.
 package external
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/IceWhaleTech/CasaOS-Common/internalapi"
 	"github.com/IceWhaleTech/CasaOS-Common/model"
-	http2 "github.com/IceWhaleTech/CasaOS-Common/utils/http"
 )
 
 const (
@@ -29,94 +28,92 @@ type ManagementService interface {
 	GetPort() (error, string)
 }
 
-type managementService struct {
-	address string
+type managementService struct{ client *http.Client }
+
+func privateRequest(client *http.Client, method, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequest(method, "http://unix"+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if method == http.MethodPut {
+		req.Header.Set("accept", "application/json")
+	}
+	return client.Do(req)
 }
 
 func (m *managementService) CreateRoute(route *model.Route) error {
-	url := strings.TrimSuffix(m.address, "/") + "/" + strings.TrimPrefix(APIGatewayRoutes, "/")
 	body, err := json.Marshal(route)
 	if err != nil {
 		return err
 	}
-
-	response, err := http2.Post(url, body, 30*time.Second)
+	response, err := privateRequest(m.client, http.MethodPost, APIGatewayRoutes, body)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
-
 	if response.StatusCode != http.StatusCreated {
 		return errors.New("failed to create route (status code: " + fmt.Sprint(response.StatusCode) + ")")
 	}
-
 	return nil
 }
 
 func (m *managementService) ChangePort(request *model.ChangePortRequest) error {
-	url := strings.TrimSuffix(m.address, "/") + "/" + strings.TrimPrefix(APIGatewayPort, "/")
 	body, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-
-	response, err := http2.Put(url, body, 30*time.Second)
+	response, err := privateRequest(m.client, http.MethodPut, APIGatewayPort, body)
 	if err != nil {
 		return err
 	}
-
+	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return errors.New("failed to change port (status code: " + fmt.Sprint(response.StatusCode) + ")")
 	}
-
 	return nil
 }
 
 func (m *managementService) GetPort() (error, string) {
-	url := strings.TrimSuffix(m.address, "/") + "/" + strings.TrimPrefix(APIGatewayPort, "/")
-
-	response, err := http2.Get(url, 30*time.Second)
+	response, err := privateRequest(m.client, http.MethodGet, APIGatewayPort, nil)
 	if err != nil {
 		return err, ""
 	}
-
+	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return errors.New("failed to change port (status code: " + fmt.Sprint(response.StatusCode) + ")"), ""
 	}
-	str, err := ioutil.ReadAll(response.Body)
+	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		return err, ""
 	}
-	return nil, string(str)
+	return nil, string(body)
 }
 
-func NewManagementService(RuntimePath string) (ManagementService, error) {
-	managementAddressFile := filepath.Join(RuntimePath, ManagementURLFilename)
-
-	retry := 10
-
-	for retry > 0 {
-		if _, err := os.Stat(managementAddressFile); err == nil {
-			break
+func NewManagementService(runtimePath string) (ManagementService, error) {
+	client := internalapi.NewClient(runtimePath, internalapi.GatewaySocket, 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/ping", nil)
+		if err != nil {
+			return nil, err
 		}
-
-		fmt.Printf("gateway management address file `%s` not found, retrying in 1 second...(%d)\n", managementAddressFile, retry)
-
-		time.Sleep(1 * time.Second)
-
-		retry--
+		response, err := client.Do(req)
+		if err == nil {
+			response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				return &managementService{client: client}, nil
+			}
+			err = fmt.Errorf("failed to ping gateway (status code: %d)", response.StatusCode)
+		}
+		select {
+		case <-ctx.Done():
+			client.CloseIdleConnections()
+			return nil, fmt.Errorf("gateway not ready: %w", err)
+		case <-time.After(time.Second):
+		}
 	}
-
-	address, err := getAddress(managementAddressFile)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := ping(address, 30*time.Second); err != nil {
-		return nil, err
-	}
-
-	return &managementService{
-		address: address,
-	}, nil
 }

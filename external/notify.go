@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
-	"strings"
 	"time"
 
-	http2 "github.com/IceWhaleTech/CasaOS-Common/utils/http"
+	"github.com/IceWhaleTech/CasaOS-Common/internalapi"
 )
 
 const (
@@ -22,23 +20,16 @@ type NotifyService interface {
 	SendSystemStatusNotify(message map[string]interface{}) error
 }
 type notifyService struct {
-	addressFile string
+	client *http.Client
 }
 
 func (n *notifyService) SendNotify(path string, message interface{}) error {
-	address, err := getAddress(n.addressFile)
-	if err != nil {
-		return err
-	}
-
-	url := strings.TrimSuffix(address, "/") + APICasaOSNotify + "/" + path
-
 	body, err := json.Marshal(message)
 	if err != nil {
 		return err
 	}
 
-	response, err := http2.Post(url, body, 5*time.Second)
+	response, err := privateRequest(n.client, http.MethodPost, APICasaOSNotify+"/"+path, body)
 	if err != nil {
 		return err
 	}
@@ -59,6 +50,6 @@ func (n *notifyService) SendSystemStatusNotify(message map[string]interface{}) e
 
 func NewNotifyService(runtimePath string) NotifyService {
 	return &notifyService{
-		addressFile: filepath.Join(runtimePath, CasaOSURLFilename),
+		client: internalapi.NewClient(runtimePath, internalapi.CasaOSSocket, 5*time.Second),
 	}
 }

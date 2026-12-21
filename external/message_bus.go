@@ -1,21 +1,23 @@
 package external
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"text/tabwriter"
+	"time"
+
+	"github.com/IceWhaleTech/CasaOS-Common/internalapi"
 )
 
 const (
+	// Deprecated: only for removing the stale file; nothing reads it any more.
 	MessageBusAddressFilename = "message-bus.url"
 	APIMessageBus             = "/v2/message_bus"
+	// MessageBusServer is the base URL for generated clients over NewMessageBusHTTPClient.
+	MessageBusServer = "http://unix" + APIMessageBus
 )
 
 type EventType struct {
@@ -61,43 +63,18 @@ func PrintEventTypesAsMarkdown(sourceID, version string, eventTypes []EventType)
 	}
 }
 
-func GetMessageBusAddress(runtimePath string) (string, error) {
-	address, err := getAddress(filepath.Join(runtimePath, MessageBusAddressFilename))
-	if err != nil {
-		return "", err
-	}
-
-	return strings.TrimRight(address, "/") + APIMessageBus, nil
+// NewMessageBusHTTPClient returns a client for the private MessageBus socket. It never
+// falls back to TCP or /tmp and does not follow redirects. MessageBusServer only supplies
+// the request host and path to generated clients.
+func NewMessageBusHTTPClient(runtimePath string) *http.Client {
+	client := internalapi.NewClient(runtimePath, internalapi.MessageBusSocket, 10*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
 }
 
-func PublishEventInSocket(ctx context.Context, SourceID string, Name string, properties map[string]string) (*http.Response, error) {
-	socketPath := "/tmp/message-bus.sock"
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", socketPath)
-			},
-		},
-	}
-
-	body, err := json.Marshal(properties)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest("POST",
-		fmt.Sprintf("http://unix/v2/message_bus/event/%s/%s", SourceID, Name),
-		bytes.NewBuffer(body),
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return resp, err
-	}
-	defer resp.Body.Close()
-	return resp, nil
+// DialMessageBus opens a hardened connection to the private MessageBus socket (for the
+// WebSocket subscriber). The caller owns the returned conn and must close it.
+func DialMessageBus(ctx context.Context, runtimePath string) (net.Conn, error) {
+	// The transport pools nothing when only DialContext is used, so there is nothing to close.
+	return internalapi.NewTransport(runtimePath, internalapi.MessageBusSocket).DialContext(ctx, "", "")
 }
